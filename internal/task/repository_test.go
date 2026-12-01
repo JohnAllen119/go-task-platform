@@ -49,6 +49,37 @@ func openTestDB(t *testing.T) *sql.DB {
 	}
 	return db
 }
+func openSchedulerTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := os.Getenv("GO_TASK_PLATFORM_SCHEDULER_TEST_DSN")
+	if dsn == "" {
+		t.Fatalf("get dsn failed")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("open mysql failed:%v", err)
+	}
+	t.Cleanup(func() {
+		db.Close()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = db.PingContext(ctx)
+	if err != nil {
+		t.Fatalf("db connect failed:%v", err)
+	}
+	var dbName string
+	err = db.QueryRowContext(ctx, `
+	SELECT DATABASE()
+	`).Scan(&dbName)
+	if err != nil {
+		t.Fatalf("query failed:%v", err)
+	}
+	if dbName != "go_task_platform_scheduler_test" {
+		t.Fatalf("expect:go_task_platform_scheduler_test,get:%s", dbName)
+	}
+	return db
+}
 func TestDatabaseConnection(t *testing.T) {
 	openTestDB(t)
 }
@@ -1116,5 +1147,146 @@ func TestRenewLeaseAfterSucceeded(t *testing.T) {
 	}
 	if !oldTime.Time.Equal(newTime.Time) {
 		t.Fatalf("oldtime!=newtime")
+	}
+}
+func insertTestTask(
+	t *testing.T,
+	db *sql.DB,
+	status string,
+	leaseOffsetMinutes *int,
+) uint64 {
+	t.Helper()
+	result, err := db.Exec(`
+	INSERT INTO tasks(task_type,payload,status,lease_expires_at)
+	VALUES(?,?,?,TIMESTAMPADD(MINUTE,?,NOW(6)))
+	`, "email", `{"to":"test@example.com"}`, status, leaseOffsetMinutes)
+	if err != nil {
+		t.Fatalf("exec failed:%v", err)
+	}
+	idd, err := result.LastInsertId()
+	if err != nil {
+		t.Fatalf("get last insert id failed:%v", err)
+	}
+	if idd <= 0 {
+		t.Fatalf("id <= 0")
+	}
+	t.Cleanup(func() {
+		_, err := db.Exec(`
+		DELETE FROM tasks
+		WHERE id=?
+		`, idd)
+		if err != nil {
+			t.Fatalf("delete failed:%v", err)
+		}
+	})
+	id := uint64(idd)
+	return id
+}
+func TestFindSchedulableTaskIDs(t *testing.T) {
+	db := openSchedulerTestDB(t)
+	limit := 10
+	expired := -1
+	valid := 1
+	ctx := context.Background()
+	id1 := insertTestTask(t, db, "pending", nil)
+	id2 := insertTestTask(t, db, "running", &expired)
+
+	insertTestTask(t, db, "running", &valid)
+	insertTestTask(t, db, "succeeded", nil)
+	insertTestTask(t, db, "failed", nil)
+	ids, err := FindSchedulableTaskIDs(ctx, db, limit)
+	if err != nil {
+		t.Fatalf("find schedulable task ids failed:%v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("expect len(ids):2,get:%d", len(ids))
+	}
+	if ids[0] != id1 {
+		t.Fatalf("expect:ids[0]=:%d,get:%d", id1, ids[0])
+	}
+	if ids[1] != id2 {
+		t.Fatalf("expect:ids[1]=:%d,get:%d", id2, ids[1])
+	}
+}
+
+func TestFindSchedulableTaskIDsLimit(t *testing.T) {
+	db := openSchedulerTestDB(t)
+	limit := 3
+	ctx := context.Background()
+	id1 := insertTestTask(t, db, "pending", nil)
+	id2 := insertTestTask(t, db, "pending", nil)
+	id3 := insertTestTask(t, db, "pending", nil)
+	insertTestTask(t, db, "pending", nil)
+	insertTestTask(t, db, "pending", nil)
+	ids, err := FindSchedulableTaskIDs(ctx, db, limit)
+	if err != nil {
+		t.Fatalf("findSchedulableTaskID failed:%v", err)
+	}
+	if len(ids) != limit {
+		t.Fatalf("len(ids)!=limit")
+	}
+	if ids[0] != id1 {
+		t.Fatalf("expect id[0]=%d,get:%d", id1, ids[0])
+	}
+	if ids[1] != id2 {
+		t.Fatalf("expect id[1]=%d,get:%d", id2, ids[1])
+	}
+	if ids[2] != id3 {
+		t.Fatalf("expect id[2]=%d,get:%d", id3, ids[2])
+	}
+
+}
+
+func TestFindSchedulableTaskIDsEmpty(t *testing.T) {
+	db := openSchedulerTestDB(t)
+	var cnt int
+	err := db.QueryRow(`
+	SELECT COUNT(*)
+	FROM tasks
+	`).Scan(&cnt)
+	if err != nil {
+		t.Fatalf("query failed:%v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("cnt != 0")
+	}
+	limit := 3
+	ctx := context.Background()
+	ids, err := FindSchedulableTaskIDs(ctx, db, limit)
+	if err != nil {
+		t.Fatalf("find schedulableTaskIDs failed :%v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("len(ids)!=0")
+	}
+}
+
+func TestFindSchedulableTaskIDsInvalidLimit(t *testing.T) {
+	ctx := context.Background()
+	limits := []int{-1, 0}
+	for _, limit := range limits {
+		ids, err := FindSchedulableTaskIDs(ctx, nil, limit)
+		if err == nil {
+			t.Fatalf("find schedulable task ids succeed")
+		}
+		if ids != nil {
+			t.Fatalf("ids != nil")
+		}
+	}
+}
+func TestFindSchedulableTaskIDsNullLease(t *testing.T) {
+	db := openSchedulerTestDB(t)
+	ctx := context.Background()
+	id1 := insertTestTask(t, db, "pending", nil)
+	insertTestTask(t, db, "running", nil)
+	ids, err := FindSchedulableTaskIDs(ctx, db, 3)
+	if err != nil {
+		t.Fatalf("findSchedulableTaskID failed:%v", err)
+	}
+	if len(ids) != 1 {
+		t.Fatalf("len(ids)!=1")
+	}
+	if ids[0] != id1 {
+		t.Fatalf("expect id[0]=%d,get:%d", id1, ids[0])
 	}
 }

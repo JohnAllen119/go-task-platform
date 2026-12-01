@@ -104,3 +104,36 @@ func RenewLease(
 	}
 	return true, nil
 }
+
+func FindSchedulableTaskIDs(
+	ctx context.Context,
+	db *sql.DB,
+	limit int,
+) ([]uint64, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit <= 0")
+	}
+	rows, err := db.QueryContext(ctx, `
+	SELECT id
+	FROM tasks
+	WHERE status='pending' OR (status='running' AND lease_expires_at <=NOW(6))
+	ORDER BY id ASC
+	LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]uint64, 0, limit)
+	for rows.Next() {
+		var id uint64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
